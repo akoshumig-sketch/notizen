@@ -332,7 +332,7 @@
   }
   #modal.show { display: flex; animation: fade .15s ease; }
   .mbox { background: #fff; border-radius: 22px; padding: 20px; width: 100%; max-width: 400px; box-shadow: 0 20px 60px rgba(0,0,0,.25); box-sizing: border-box; }
-  #mText { font-size: 17px; font-weight: 600; margin-bottom: 12px; line-height: 1.4; }
+  #mText { font-size: 17px; font-weight: 600; margin-bottom: 12px; line-height: 1.4; white-space: pre-line; }
   #mInput, #mArea {
     width: 100%; box-sizing: border-box; font-size: 17px; font-family: inherit; padding: 11px 13px; outline: none;
     border: 1px solid var(--line); background: #fafafc; border-radius: 10px; -webkit-user-select: text; user-select: text;
@@ -1455,6 +1455,292 @@ async function selToHandwriting() {
   ensurePages(); setSel(keepStrokes.concat(out), keepItems); saveNotes();
   toast((recognized ? 'Erkannt: „' + recognized + '“. ' : '') + (miss.size ? 'Nicht angelernt: ' + [...miss].join(' ') : (recognized ? '' : 'In Handschrift umgewandelt')));
 }
+// =====================================================================
+//  Rechnen: markierte handgeschriebene Rechnung erkennen und lösen
+//  (offline: Zeichen per Punktwolken-Vergleich ($P) mit den angelernten Proben,
+//   Hochzahl/Wurzel/Bruch über die Lage der Zeichen)
+// =====================================================================
+const MN = 32;
+function pcCloud(strokes) {   // strokes: Arrays von [x,y,…]
+  let pts = [];
+  strokes.forEach((s, id) => s.forEach(q => pts.push([q[0], q[1], id])));
+  if (!pts.length) return null;
+  let L = 0;
+  for (let i = 1; i < pts.length; i++) if (pts[i][2] === pts[i - 1][2]) L += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  const I = L / (MN - 1);
+  let out;
+  if (!(I > 1e-6)) out = Array.from({ length: MN }, () => pts[0].slice());
+  else {
+    out = [pts[0].slice()]; let D = 0;
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i][2] !== pts[i - 1][2]) continue;
+      const a = pts[i - 1], b = pts[i], d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (D + d >= I && d > 0) {
+        const t = (I - D) / d, q = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), b[2]];
+        out.push(q); pts.splice(i, 0, q); D = 0;
+      } else D += d;
+    }
+    while (out.length < MN) out.push(pts[pts.length - 1].slice());
+    out.length = MN;
+  }
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const q of out) { x0 = Math.min(x0, q[0]); x1 = Math.max(x1, q[0]); y0 = Math.min(y0, q[1]); y1 = Math.max(y1, q[1]); }
+  const sc = Math.max(x1 - x0, y1 - y0) || 1;
+  let cx = 0, cy = 0;
+  out = out.map(q => [(q[0] - x0) / sc, (q[1] - y0) / sc]);
+  out.forEach(q => { cx += q[0]; cy += q[1]; }); cx /= MN; cy /= MN;
+  return out.map(q => [q[0] - cx, q[1] - cy]);
+}
+function pcDist(a, b, start) {
+  const used = new Uint8Array(MN); let sum = 0, i = start;
+  do {
+    let min = Infinity, idx = 0;
+    for (let j = 0; j < MN; j++) if (!used[j]) { const dx = a[i][0] - b[j][0], dy = a[i][1] - b[j][1], d = dx * dx + dy * dy; if (d < min) { min = d; idx = j; } }
+    used[idx] = 1; sum += (1 - ((i - start + MN) % MN) / MN) * Math.sqrt(min); i = (i + 1) % MN;
+  } while (i !== start);
+  return sum;
+}
+function pcMatch(a, b) { let m = Infinity; for (let i = 0; i < MN; i += 5) m = Math.min(m, pcDist(a, b, i), pcDist(b, a, i)); return m; }
+// Vorlagen: angelernte Proben + ein paar gezeichnete Grundformen
+let mathTplCache = null;
+function mathTemplates() {
+  const g = convGlyphs();
+  if (mathTplCache && mathTplCache.g === g) return mathTplCache.t;
+  const t = [];
+  for (const ch of '0123456789()+x/') for (const sm of (g[ch] || [])) { const c = sm && sm.s && sm.s.length && pcCloud(sm.s); if (c) t.push({ ch: ch === 'x' ? '×' : ch, c }); }
+  const arc = (a0, a1, cx, r) => Array.from({ length: 12 }, (_, i) => { const a = a0 + (a1 - a0) * i / 11; return [cx + Math.cos(a) * r * 0.35, 0.5 + Math.sin(a) * 0.5]; });
+  const synth = [['+', [[[0.5, 0], [0.5, 1]], [[0, 0.5], [1, 0.5]]]], ['+', [[[0, 0.5], [1, 0.5]], [[0.5, 0], [0.5, 1]]]],
+    ['×', [[[0, 0], [1, 1]], [[1, 0], [0, 1]]]], ['×', [[[1, 0], [0, 1]], [[0, 0], [1, 1]]]],
+    ['(', [arc(-Math.PI / 2 - 0.2, -3 * Math.PI / 2 + 0.2, 1, 1)]], [')', [arc(-Math.PI / 2 + 0.2, Math.PI / 2 - 0.2, 0, 1)]]];
+  for (const [ch, s] of synth) t.push({ ch, c: pcCloud(s) });
+  mathTplCache = { g, t };
+  return t;
+}
+function mathClassify(strokes) {
+  const c = pcCloud(strokes.map(st => st.p)); if (!c) return '?';
+  let best = '?', bd = Infinity;
+  for (const tp of mathTemplates()) { const d = pcMatch(c, tp.c); if (d < bd) { bd = d; best = tp.ch; } }
+  return best;
+}
+const isDig = ch => /^[0-9]$/.test(ch);
+const med = a => { const s = a.slice().sort((x, y) => x - y); return s.length ? s[s.length >> 1] : 0; };
+// Liest die markierten Striche als Rechnung → { expr, H, baseY, endX, eq }
+function mathRead(strokes) {
+  const S = strokes.filter(st => st.p.length).map(st => {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const q of st.p) { x0 = Math.min(x0, q[0]); x1 = Math.max(x1, q[0]); y0 = Math.min(y0, q[1]); y1 = Math.max(y1, q[1]); }
+    return { st, x0, y0, x1, y1, w: x1 - x0, h: y1 - y0 };
+  });
+  if (!S.length) return null;
+  const tall = S.filter(o => o.h >= 0.5 * o.w && o.h > 0).map(o => o.h);
+  const H0 = med(tall) || Math.max(...S.map(o => Math.max(o.w, o.h))) || 10;
+  S.forEach(o => { o.tiny = Math.max(o.w, o.h) < 0.28 * H0; o.flat = !o.tiny && o.h < 0.3 * o.w; o.used = false; });
+  const els = [];
+  const box = list => { const b = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }; for (const o of list) { b.x0 = Math.min(b.x0, o.x0); b.y0 = Math.min(b.y0, o.y0); b.x1 = Math.max(b.x1, o.x1); b.y1 = Math.max(b.y1, o.y1); } return b; };
+  // Wurzeln: Haken (von halber Höhe runter, dann ganz nach oben rechts), Dach im selben oder eigenem Strich
+  for (const o of S) {
+    if (o.tiny || o.flat || o.h < 0.6 * H0) continue;
+    const p = o.st.p; if (p.length < 4) continue;
+    let li = 0; p.forEach((q, i) => { if (q[1] > p[li][1]) li = i; });
+    if (li < 1 || li > p.length - 2) continue;
+    const low = p[li], s0 = p[0];
+    if (s0[0] > low[0] || low[1] - s0[1] < 0.15 * o.h || low[1] - s0[1] > 0.85 * o.h) continue;
+    let ti = li; for (let i = li; i < p.length; i++) if (p[i][1] < p[ti][1]) ti = i;
+    if (p[ti][1] > o.y0 + 0.15 * o.h || p[ti][0] <= low[0]) continue;
+    if (low[0] - o.x0 > 0.6 * (p[ti][0] - o.x0)) continue;   // linker Arm muss kürzer sein
+    let roofX1 = p[ti][0]; for (let i = ti; i < p.length; i++) roofX1 = Math.max(roofX1, p[i][0]);
+    const r = { k: 'root', lowX: low[0], topX: p[ti][0], roofY: p[ti][1], roofX1, parts: [o] };
+    const roof = S.find(f => f.flat && !f.used && Math.abs(f.x0 - p[ti][0]) < 0.6 * H0 && Math.abs(f.y0 - p[ti][1]) < 0.5 * H0 && f.x1 > roofX1);
+    if (roof) { roof.used = true; r.roofX1 = roof.x1; r.parts.push(roof); }
+    r.noRoof = r.roofX1 - r.topX < 0.4 * H0;
+    o.used = true; Object.assign(r, box(r.parts)); els.push(r);
+  }
+  // Bruchstriche: lange waagrechte Linie mit Zeichen darüber und darunter
+  const body = S.filter(o => !o.used && !o.flat && !o.tiny);
+  for (const o of S) {
+    if (o.used || !o.flat || o.w < 0.8 * H0) continue;
+    const y = (o.y0 + o.y1) / 2, inR = b => (b.x0 + b.x1) / 2 >= o.x0 && (b.x0 + b.x1) / 2 <= o.x1;
+    const up = body.some(b => inR(b) && b.y1 < y + 0.1 * H0 && y - b.y1 < 1.2 * H0);
+    const dn = body.some(b => inR(b) && b.y0 > y - 0.1 * H0 && b.y0 - y < 1.2 * H0);
+    if (up && dn) { o.used = true; els.push({ k: 'bar', y, x0: o.x0, y0: o.y0, x1: o.x1, y1: o.y1 }); }
+  }
+  // restliche Striche zu Zeichen gruppieren (überlappen sich waagrecht)
+  const R = S.filter(o => !o.used).sort((a, b) => a.x0 - b.x0);
+  const par = R.map((_, i) => i), find = i => par[i] === i ? i : (par[i] = find(par[i]));
+  for (let i = 0; i < R.length; i++) for (let j = i + 1; j < R.length; j++) {
+    const a = R[i], b = R[j];
+    const ov = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0), nar = Math.max(Math.min(a.w, b.w), 0.15 * H0);
+    const vg = Math.max(0, Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1));
+    if (ov >= 0.4 * nar && vg < 0.35 * H0) par[find(j)] = find(i);
+  }
+  const G = new Map(); R.forEach((o, i) => { const r = find(i); if (!G.has(r)) G.set(r, []); G.get(r).push(o); });
+  for (const parts of G.values()) {
+    let ch;
+    if (parts.every(o => o.tiny)) {
+      const b = box(parts);
+      ch = parts.length >= 2 && (b.y1 - b.y0) > (b.x1 - b.x0) ? ':' : '.';
+    } else if (parts.every(o => o.flat)) ch = parts.length >= 2 ? '=' : '-';
+    else ch = mathClassify(parts.slice().sort((a, b) => strokes.indexOf(a.st) - strokes.indexOf(b.st)).map(o => o.st));
+    els.push({ k: 'sym', ch, ...box(parts) });
+  }
+  const info = { base: [] };
+  let expr = mathBuild(els, H0, info, 0).replace(/\s+/g, '');
+  let eq = false;
+  if (/=$/.test(expr)) { expr = expr.slice(0, -1); eq = true; }
+  expr = expr.replace(/=/g, '');
+  const all = box(S);
+  const H = med(info.base.map(e => e.y1 - e.y0)) || H0;
+  const baseY = info.base.length ? med(info.base.map(e => e.y1)) : (all.y0 + all.y1) / 2 + H / 2;
+  return { expr, H, baseY, endX: all.x1, eq };
+}
+const mCx = e => (e.x0 + e.x1) / 2, mCy = e => (e.y0 + e.y1) / 2;
+const mPar = s => /^[0-9,]+$/.test(s) ? s : '(' + s + ')';
+function mathBuild(els, H, info, depth) {
+  els = els.slice();
+  for (;;) {
+    const st = els.filter(e => e.k === 'root' || e.k === 'bar').sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0))[0];
+    if (!st) break;
+    let kids, s;
+    if (st.k === 'bar') {
+      const inR = e => e !== st && mCx(e) >= st.x0 - 0.1 * H && mCx(e) <= st.x1 + 0.1 * H;
+      const num = els.filter(e => inR(e) && mCy(e) < st.y), den = els.filter(e => inR(e) && mCy(e) > st.y);
+      kids = num.concat(den);
+      s = mPar(mathBuild(num, H, info, depth + 1)) + '/' + mPar(mathBuild(den, H, info, depth + 1));
+    } else {
+      if (st.noRoof) {   // ohne Dach: die direkt folgende Zahl
+        const right = els.filter(e => e !== st && e.k === 'sym' && e.x0 > st.lowX).sort((a, b) => a.x0 - b.x0);
+        kids = []; let last = st.topX;
+        for (const e of right) { if (!(isDig(e.ch) || e.ch === '.') || e.x0 - last > 0.8 * H) break; kids.push(e); last = e.x1; }
+      } else kids = els.filter(e => e !== st && mCx(e) > st.lowX && mCx(e) <= st.roofX1 + 0.1 * H && mCy(e) > st.roofY);
+      s = '√' + mPar(mathBuild(kids, H, info, depth + 1));
+    }
+    const K = new Set(kids); K.add(st);
+    const b = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    for (const e of K) { b.x0 = Math.min(b.x0, e.x0); b.y0 = Math.min(b.y0, e.y0); b.x1 = Math.max(b.x1, e.x1); b.y1 = Math.max(b.y1, e.y1); }
+    els = els.filter(e => !K.has(e));
+    els.push({ k: 'atom', s, ...b });
+  }
+  return mathSeq(els, H, info, depth);
+}
+function mathSeq(els, H, info, depth) {
+  els = els.slice().sort((a, b) => a.x0 - b.x0);
+  let out = '', base = null;
+  const isSup = (e, b) => {
+    if (!b || (e.k === 'sym' && (e.ch === '.' || e.ch === ':' || e.ch === '='))) return false;
+    const bh = b.y1 - b.y0, eh = e.y1 - e.y0;
+    if (e.k === 'sym' && (e.ch === '-' || e.ch === '+')) return e.y1 < b.y0 + 0.35 * bh;
+    return e.y1 < b.y0 + 0.55 * bh && eh < 0.85 * bh && mCy(e) < b.y0 + 0.4 * bh;
+  };
+  for (let i = 0; i < els.length; i++) {
+    const e = els[i];
+    if (base && isSup(e, base)) {
+      const grp = [e];
+      while (i + 1 < els.length && isSup(els[i + 1], base)) grp.push(els[++i]);
+      out += '^' + mPar(mathSeq(grp, H, info, depth + 1));
+      continue;
+    }
+    if (e.k === 'atom') { out += e.s; base = e; continue; }
+    let ch = e.ch;
+    if (ch === '.') {
+      const prev = els[i - 1];
+      ch = prev && prev.k === 'sym' && isDig(prev.ch) && mCy(e) > prev.y0 + 0.7 * (prev.y1 - prev.y0) && els[i + 1] && els[i + 1].k === 'sym' && isDig(els[i + 1].ch) ? ',' : '·';
+    }
+    if (ch === '×') ch = '·';
+    if (ch === ':') ch = ':';
+    out += ch;
+    if (isDig(ch) || ch === ')') { base = e; if (!depth) info.base.push(e); }
+    else if (ch !== ',') base = null;
+  }
+  return out;
+}
+// Rechnen: + − · : / ^ √ ( ), Komma oder Punkt als Dezimaltrenner, Malzeichen darf fehlen
+function mathEval(src) {
+  const s = String(src || '').replace(/\s+/g, '').replace(/sqrt/gi, '√').replace(/[−–]/g, '-').replace(/[·×x*]/gi, '*').replace(/[:÷]/g, '/').replace(/²/g, '^2').replace(/³/g, '^3');
+  if (!s) return { ok: false, err: 'Keine Rechnung erkannt.' };
+  const T = []; let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (/[0-9.,]/.test(c)) { let j = i; while (j < s.length && /[0-9.,]/.test(s[j])) j++; const n = s.slice(i, j).replace(',', '.'); if (!/^\d*\.?\d+$|^\d+\.$/.test(n)) return { ok: false, err: 'Zahl „' + s.slice(i, j) + '“ verstehe ich nicht.' }; T.push(+n); i = j; }
+    else if ('+-*/^()√'.includes(c)) { T.push(c); i++; }
+    else return { ok: false, err: 'Das Zeichen „' + c + '“ kann ich nicht rechnen.' };
+  }
+  let p = 0;
+  const peek = () => T[p], num = t => typeof t === 'number';
+  const expr = () => { let v = term(); while (peek() === '+' || peek() === '-') { const o = T[p++]; const r = term(); v = o === '+' ? v + r : v - r; } return v; };
+  const term = () => {
+    let v = unary();
+    for (;;) {
+      const t = peek();
+      if (t === '*' || t === '/') { p++; const r = unary(); v = t === '*' ? v * r : v / r; }
+      else if (num(t) || t === '(' || t === '√') v *= power();   // 2(3+4), 3√9
+      else return v;
+    }
+  };
+  const unary = () => { if (peek() === '-') { p++; return -unary(); } if (peek() === '+') { p++; return unary(); } return power(); };
+  const power = () => { const b = prim(); if (peek() === '^') { p++; return Math.pow(b, unary()); } return b; };
+  const prim = () => {
+    const t = T[p++];
+    if (num(t)) return t;
+    if (t === '(') { const v = expr(); if (T[p] === ')') p++; return v; }
+    if (t === '√') { const v = peek() === '-' ? unary() : power(); return Math.sqrt(v); }
+    throw new Error(t === undefined ? 'Die Rechnung hört mittendrin auf.' : 'An der Stelle „' + t + '“ stimmt etwas nicht.');
+  };
+  try {
+    const v = expr();
+    if (p < T.length) throw new Error('An der Stelle „' + T[p] + '“ stimmt etwas nicht.');
+    if (!isFinite(v)) return { ok: false, err: Number.isNaN(v) ? 'Nicht lösbar (z. B. Wurzel aus einer negativen Zahl).' : 'Division durch 0 oder zu groß.' };
+    return { ok: true, val: v };
+  } catch (e) { return { ok: false, err: e.message }; }
+}
+function mathFmt(v) {
+  if (Math.abs(v) < 1e-12) v = 0;
+  const a = Math.abs(v);
+  if (Number.isInteger(v) && a < 1e15) return { m: String(v) };
+  if (a >= 1e15 || a < 1e-6) { const [m, e] = v.toExponential(7).split('e'); return { m: m.replace(/\.?0+$/, '').replace('.', ','), e: String(+e) }; }
+  return { m: String(+v.toPrecision(10)).replace('.', ',') };
+}
+const mathShow = f => f.m + (f.e ? '·10^' + f.e : '');
+async function selCalc() {
+  if (!sel) return;
+  const ink = sel.strokes.filter(st => st.t === 'p' && st.p.length);
+  if (!ink.length) { toast('Markiere eine handgeschriebene Rechnung.'); return; }
+  let R = null;
+  try { R = mathRead(ink); } catch (e) { console.error(e); }
+  const inp = $('mInput'), head = 'Erkannte Rechnung – stimmt das? (^ = hoch, √ = Wurzel)';
+  const upd = () => { const r = mathEval(inp.value); $('mText').textContent = head + '\n' + (r.ok ? '= ' + mathShow(mathFmt(r.val)) : r.err); };
+  const pr = ask({ text: head, input: true, value: R ? R.expr : '', ok: 'Ergebnis schreiben', empty: 'Bitte gib eine Rechnung ein.', validate: v => { const r = mathEval(v); return r.ok ? '' : r.err; } });
+  inp.oninput = upd; upd();
+  const v = await pr; inp.oninput = null;
+  if (!v) return;
+  const r = mathEval(v); if (!r.ok) return;
+  const f = mathFmt(r.val);
+  if (!R) { toast('= ' + mathShow(f)); return; }
+  // Ergebnis in der angelernten Handschrift rechts neben die Rechnung schreiben
+  const g = convGlyphs();
+  const dh = med('0123456789'.split('').flatMap(c => (g[c] || []).map(sm => { let y = Infinity; sm.s.forEach(st => st.forEach(q => { y = Math.min(y, q[1]); })); return BASE - y; })).filter(x => x > 20)) || 150;
+  const s = R.H / dh, gid = Date.now(), out = [], miss = new Set();
+  const most = a => { const m = new Map(); a.forEach(x => m.set(x, (m.get(x) || 0) + 1)); return [...m].sort((x, y) => y[1] - x[1])[0][0]; };
+  const col = most(ink.map(st => st.c || '#000')), w = med(ink.map(st => st.w));
+  const write = (text, x, base, sc) => {
+    const L = layoutText(text, { s: sc, maxW: 1e9 });
+    L.missing.forEach(c => miss.add(c));
+    out.push(...renderLayout(L, () => base, gid, x));
+    return x + L.lines[0].reduce((a, it) => a + it.adv, 0);
+  };
+  let x = R.endX + R.H * 0.4;
+  x = write((R.eq ? '' : '= ') + f.m, x, R.baseY, s);
+  if (f.e) {
+    out.push({ t: 'p', w: w * 1.6, g: gid, p: [[x + R.H * 0.15, R.baseY - R.H * 0.45, 0.5], [x + R.H * 0.16, R.baseY - R.H * 0.45, 0.5]] });
+    x = write('10', x + R.H * 0.35, R.baseY, s);
+    write(f.e, x + R.H * 0.05, R.baseY - R.H * 0.55, s * 0.6);
+  }
+  if (miss.size) { toast('= ' + mathShow(f) + ' (nicht angelernt: ' + [...miss].join(' ') + ')'); return; }
+  out.forEach(st => { st.c = col; if (st.w !== w * 1.6) st.w = w; });
+  pushHistory();
+  data.strokes.push(...out);
+  ensurePages(); setSel([], []); saveNotes();
+  toast(v.replace(/\s+/g, '') + ' = ' + mathShow(f));
+}
 // Reihenfolge (Ebene) der markierten Bilder/Texte ändern
 function arrange(k) {
   if (!sel || !sel.items.length) return;
@@ -1478,7 +1764,7 @@ function placeSelBar() {
     const B = (k, t, c) => `<button data-k="${k}"${c ? ' class="danger"' : ''}>${t}</button>`;
     bar.innerHTML = !sel ? B('paste', 'Einfügen')
       : arrMode ? B('front', 'Ganz nach vorn') + B('fwd', 'Eine nach vorn') + B('back', 'Eine nach hinten') + B('bottom', 'Ganz nach hinten') + B('arrDone', 'Fertig')
-      : B('cut', 'Ausschneiden') + B('copy', 'Kopieren') + B('dup', 'Duplizieren') + B('hand', 'In Handschrift') + (sel.items.length ? B('arr', 'Ebene') : '') + B('del', 'Löschen', 1);
+      : B('cut', 'Ausschneiden') + B('copy', 'Kopieren') + B('dup', 'Duplizieren') + B('hand', 'In Handschrift') + (sel.strokes.length ? B('calc', 'Berechnen') : '') + (sel.items.length ? B('arr', 'Ebene') : '') + B('del', 'Löschen', 1);
     selBarKey = key;
   }
   bar.style.display = 'flex';
@@ -1501,6 +1787,7 @@ $('selBar').onclick = e => {
   else if (k === 'dup') { selCopy(); const bb = selBox(); clipPaste(bb.x + bb.w / 2 + 24, bb.y + bb.h / 2 + 24); }
   else if (k === 'del') selDelete();
   else if (k === 'hand') selToHandwriting();
+  else if (k === 'calc') selCalc();
   else if (k === 'arr') { arrMode = true; requestDraw(); }
   else if (k === 'arrDone') { arrMode = false; requestDraw(); }
   else if (k === 'front' || k === 'fwd' || k === 'back' || k === 'bottom') arrange(k);
@@ -1674,7 +1961,7 @@ function endPointer(e) {
       requestDraw();
     } else if (cur.kind === 'pen' && T.pen.scribble && e.type !== 'pointercancel') {
       const n = scribbleErase(cur.st);
-      if (n) { requestDraw(); toast(n === 1 ? '1 Strich gelöscht' : n + ' Striche gelöscht'); }
+      if (n) requestDraw();
     }
     cur = null; saveNotes();
   }
@@ -2982,7 +3269,7 @@ function ask(opts) {
       if (!opts.input) return close(true);
       const v = opts.area ? inp.value.replace(/\s+$/, '') : inp.value.trim();
       if (opts.area && !v.trim()) return close('');
-      const problem = !v ? 'Bitte gib einen Namen ein.' : (opts.validate ? opts.validate(v) : '');
+      const problem = !v ? (opts.empty || 'Bitte gib einen Namen ein.') : (opts.validate ? opts.validate(v) : '');
       if (problem) { err.textContent = problem; return; }
       close(v);
     };
